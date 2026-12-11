@@ -76,19 +76,37 @@
       }
     });
 
-    var sum = observations.reduce(function (a, observation) {
-      return a + observation[1];
+    // The coefficient of determination is invariant to a common scale applied
+    // to both the observations and the predictions.  Summing the squared
+    // deviations in the original units can overflow to Infinity (or underflow
+    // to zero) when the response units are very large or very small, so
+    // normalize every value by the largest observed response first.
+    var scale = observations.reduce(function (largest, observation) {
+      var magnitude = Math.abs(observation[1]);
+      return magnitude > largest ? magnitude : largest;
     }, 0);
-    var mean = sum / observations.length;
+    var normalizedScale = scale === 0 ? 1 : scale;
 
-    var ssyy = observations.reduce(function (a, observation) {
-      var difference = observation[1] - mean;
+    var normalizedObservations = observations.map(function (observation) {
+      return observation[1] / normalizedScale;
+    });
+    var normalizedPredictions = predictions.map(function (prediction) {
+      return prediction[1] / normalizedScale;
+    });
+
+    var sum = normalizedObservations.reduce(function (a, observation) {
+      return a + observation;
+    }, 0);
+    var mean = sum / normalizedObservations.length;
+
+    var ssyy = normalizedObservations.reduce(function (a, observation) {
+      var difference = observation - mean;
       return a + difference * difference;
     }, 0);
 
-    var sse = observations.reduce(function (accum, observation, index) {
-      var prediction = predictions[index];
-      var residual = observation[1] - prediction[1];
+    var sse = normalizedObservations.reduce(function (accum, observation, index) {
+      var prediction = normalizedPredictions[index];
+      var residual = observation - prediction;
       return accum + residual * residual;
     }, 0);
 
@@ -154,7 +172,17 @@
   */
   function round(number, precision) {
     var factor = Math.pow(10, precision);
-    return Math.round(number * factor) / factor;
+    var scaled = number * factor;
+
+    // For extreme magnitudes the decimal-place scaling can overflow even though
+    // the number itself is finite.  At that magnitude a double's spacing is far
+    // larger than the requested rounding increment, so rounding is a no-op in
+    // relative terms; return the number rather than producing Infinity/NaN.
+    if (!Number.isFinite(scaled) && Number.isFinite(number)) {
+      return number;
+    }
+
+    return Math.round(scaled) / factor;
   }
 
   /**
@@ -201,21 +229,47 @@
     },
     exponential: function exponential(data, options) {
       var sum = [0, 0, 0, 0, 0, 0];
+      var validData = [];
 
       for (var n = 0; n < data.length; n++) {
         if (data[n][1] !== null) {
-          sum[0] += data[n][0];
-          sum[1] += data[n][1];
-          sum[2] += data[n][0] * data[n][0] * data[n][1];
-          sum[3] += data[n][1] * Math.log(data[n][1]);
-          sum[4] += data[n][0] * data[n][1] * Math.log(data[n][1]);
-          sum[5] += data[n][0] * data[n][1];
+          validData.push(data[n]);
         }
       }
 
+      // The fit is the weighted least-squares solution of
+      // ln(y) = ln(a) + b*x with weights y.  It is exactly
+      // scale-equivariant: multiplying every response by a common factor k
+      // leaves b untouched and multiplies a (and every prediction) by k.
+      // Evaluating the moment sums with the raw responses is numerically
+      // fragile though, because products such as y*ln(y) and the determinant
+      // of the normal equations can overflow to Infinity or underflow to
+      // zero for a large or small common scale, which turns the coefficients
+      // and predictions into NaN.  Normalize the responses by the largest
+      // valid response so the moments stay well conditioned, then fold the
+      // scale back into the intercept.  This preserves the estimator (and its
+      // meaning for observations that do not lie exactly on the curve).
+      var scale = validData.length === 0 ? 1 : validData.reduce(function (largest, point) {
+        var magnitude = point[1];
+        return magnitude > largest ? magnitude : largest;
+      }, validData[0][1]);
+
+      for (var _n = 0; _n < validData.length; _n++) {
+        var x = validData[_n][0];
+        var y = validData[_n][1] / scale;
+
+        sum[0] += x;
+        sum[1] += y;
+        sum[2] += x * x * y;
+        sum[3] += y * Math.log(y);
+        sum[4] += x * y * Math.log(y);
+        sum[5] += x * y;
+      }
+
       var denominator = sum[1] * sum[2] - sum[5] * sum[5];
-      var a = Math.exp((sum[2] * sum[3] - sum[5] * sum[4]) / denominator);
+      var normalizedA = Math.exp((sum[2] * sum[3] - sum[5] * sum[4]) / denominator);
       var b = (sum[1] * sum[4] - sum[5] * sum[3]) / denominator;
+      var a = scale * normalizedA;
       var coeffA = round(a, options.precision);
       var coeffB = round(b, options.precision);
       var predict = function predict(x) {
