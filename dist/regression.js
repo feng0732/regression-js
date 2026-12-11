@@ -54,6 +54,12 @@
     }
   }
 
+  var _typeof = typeof Symbol === "function" && typeof Symbol.iterator === "symbol" ? function (obj) {
+    return typeof obj;
+  } : function (obj) {
+    return obj && typeof Symbol === "function" && obj.constructor === Symbol && obj !== Symbol.prototype ? "symbol" : typeof obj;
+  };
+
   var DEFAULT_OPTIONS = { order: 2, precision: 2, period: null };
 
   /**
@@ -158,6 +164,349 @@
   }
 
   /**
+  * Option keys that may carry a per-row frequency (occurrence count)
+  * array aligned with the data rows. The primary convention is the
+  * optional third element of each row, `[x, y, frequency]`; these option
+  * aliases are accepted as well for callers that keep the table and the
+  * frequencies separate.
+  */
+  var FREQUENCY_OPTION_KEYS = ['frequencies', 'frequency', 'freqs', 'freq', 'counts', 'count', 'occurrences', 'weights', 'weight', 'repeats'];
+
+  /**
+  * Coerce an explicit frequency value to a positive weight.
+  *
+  * @param {*} raw - The raw frequency value
+  * @return {number} The positive frequency, or 0 when the row carries
+  *                  no usable observation mass (missing, null, zero,
+  *                  negative, non-finite or non-numeric).
+  */
+  function normalizeFrequency(raw) {
+    if (raw === null || raw === undefined) {
+      return 0;
+    }
+    var value = typeof raw === 'number' ? raw : Number(raw);
+    if (!Number.isFinite(value) || value <= 0) {
+      return 0;
+    }
+    return value;
+  }
+
+  /**
+  * Find a frequency array supplied through the options object.
+  *
+  * @param {Object} options - The fit options
+  * @return {Array<number>|null} The aligned frequency array, or null
+  */
+  function findOptionFrequencies(options) {
+    if (!options || (typeof options === 'undefined' ? 'undefined' : _typeof(options)) !== 'object') {
+      return null;
+    }
+    for (var i = 0; i < FREQUENCY_OPTION_KEYS.length; i++) {
+      var value = options[FREQUENCY_OPTION_KEYS[i]];
+      if (Array.isArray(value)) {
+        return value;
+      }
+    }
+    return null;
+  }
+
+  /**
+  * Read the frequency field of an object-style row.
+  *
+  * @param {Object} row - An object row such as `{ x, y, frequency }`
+  * @return {*} The raw frequency field, or undefined when absent
+  */
+  function objectRowFrequency(row) {
+    if (!row || (typeof row === 'undefined' ? 'undefined' : _typeof(row)) !== 'object' || Array.isArray(row)) {
+      return undefined;
+    }
+    if (row.frequency !== undefined) {
+      return row.frequency;
+    }
+    if (row.count !== undefined) {
+      return row.count;
+    }
+    if (row.occurrences !== undefined) {
+      return row.occurrences;
+    }
+    if (row.weight !== undefined) {
+      return row.weight;
+    }
+    if (row.mass !== undefined) {
+      return row.mass;
+    }
+    return undefined;
+  }
+
+  /**
+  * Detect whether the caller supplied per-row frequencies.
+  *
+  * The supported conventions are:
+  *   1. `[x, y, frequency]` rows (the compressed-table convention),
+  *   2. an aligned frequency/weight array in the options,
+  *   3. object rows carrying a frequency-like field.
+  *
+  * When no frequency information is present the returned descriptor is
+  * null and the legacy, unweighted code path is used unchanged.
+  *
+  * @param {Array} data - The input rows
+  * @param {Object} options - The fit options
+  * @return {Object|null} A frequency descriptor, or null
+  */
+  function resolveFrequencySpec(data, options) {
+    var optionFrequencies = findOptionFrequencies(options);
+    if (optionFrequencies !== null) {
+      return { mode: 'options', values: optionFrequencies };
+    }
+    if (!Array.isArray(data)) {
+      return null;
+    }
+    for (var i = 0; i < data.length; i++) {
+      var row = data[i];
+      if (Array.isArray(row) && row.length > 2 && row[2] !== undefined) {
+        return { mode: 'row' };
+      }
+      if (row && (typeof row === 'undefined' ? 'undefined' : _typeof(row)) === 'object' && !Array.isArray(row) && objectRowFrequency(row) !== undefined) {
+        return { mode: 'object' };
+      }
+    }
+    return null;
+  }
+
+  /**
+  * Resolve the effective frequency of a single row.
+  *
+  * A row without any frequency attached represents one observation
+  * (weight 1). An explicitly supplied but invalid frequency means the
+  * row has no observation mass and is excluded (weight 0).
+  *
+  * @param {Array|Object} row - The input row
+  * @param {number} index - The row index
+  * @param {Object} spec - The frequency descriptor from resolveFrequencySpec
+  * @return {number} The row frequency (a positive finite number, or 0)
+  */
+  function frequencyForRow(row, index, spec) {
+    if (spec === null) {
+      return 1;
+    }
+
+    var raw = void 0;
+    if (spec.mode === 'options') {
+      raw = spec.values[index];
+      if (raw === undefined) {
+        return 1;
+      }
+    } else if (spec.mode === 'row') {
+      if (Array.isArray(row) && row.length <= 2) {
+        return 1;
+      }
+      raw = Array.isArray(row) ? row[2] : undefined;
+      if (raw === undefined) {
+        return 1;
+      }
+    } else {
+      raw = objectRowFrequency(row);
+      if (raw === undefined) {
+        return 1;
+      }
+    }
+
+    return normalizeFrequency(raw);
+  }
+
+  /**
+  * Extract the x-y pair from either a tuple row `[x, y]` or an object
+  * row `{ x, y }`.
+  *
+  * @param {Array|Object} row - The input row
+  * @return {{x:*, y:*}|null} The raw x and y values
+  */
+  function rowXY(row) {
+    if (Array.isArray(row)) {
+      return { x: row[0], y: row[1] };
+    }
+    if (row && (typeof row === 'undefined' ? 'undefined' : _typeof(row)) === 'object') {
+      return { x: row.x, y: row.y };
+    }
+    return null;
+  }
+
+  /**
+  * Weighted linear least squares on transformed variables.
+  *
+  * The logarithmic fit is a linear fit of `y` against `u = ln(x)`; the
+  * power-law fit is a linear fit of `v = ln(y)` against `u = ln(x)`.
+  * The normal equations are the weighted counterparts of the sums used
+  * by the unweighted methods: every per-row product is multiplied by the
+  * row frequency. Rows are never expanded, so memory usage stays
+  * proportional to the number of table rows no matter how large the
+  * total frequency is.
+  *
+  * Rows with a missing/non-finite response, an invalid transformed
+  * coordinate (for example `x <= 0` for `ln(x)` or `y <= 0` for
+  * `ln(y)`), or a zero/invalid frequency do not contribute.
+  *
+  * @param {Array} data - The compressed input rows
+  * @param {Object} options - The fit options
+  * @param {Function} transformResponse - Maps the original response y to
+  *                                      the fitted scale (`y` or `Math.log(y)`)
+  * @return {{slope:number, intercept:number, participating:Array, totalWeight:number}}
+  *         The transformed-space coefficients and the contributing rows
+  */
+  function weightedTransformedFit(data, options, transformResponse) {
+    var spec = resolveFrequencySpec(data, options);
+    var sums = {
+      weight: 0, // Σ w
+      u: 0, // Σ w·u
+      v: 0, // Σ w·v
+      uu: 0, // Σ w·u²
+      uv: 0 // Σ w·u·v
+    };
+    var participating = [];
+
+    for (var i = 0; i < data.length; i++) {
+      var row = data[i];
+      var xy = rowXY(row);
+      var hasResponse = xy !== null && xy.y !== null && xy.y !== undefined;
+      var weight = hasResponse ? frequencyForRow(row, i, spec) : 0;
+      var x = hasResponse ? Number(xy.x) : NaN;
+      var y = hasResponse ? Number(xy.y) : NaN;
+      var u = Number.isFinite(x) ? Math.log(x) : NaN;
+      var v = Number.isFinite(y) ? transformResponse(y) : NaN;
+
+      var eligible = hasResponse && Number.isFinite(weight) && weight > 0 && Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(u) && Number.isFinite(v);
+
+      if (eligible) {
+        sums.weight += weight;
+        sums.u += weight * u;
+        sums.v += weight * v;
+        sums.uu += weight * u * u;
+        sums.uv += weight * u * v;
+
+        participating.push({ index: i, y: y, weight: weight });
+      }
+    }
+
+    var totalWeight = sums.weight;
+    var determinant = totalWeight * sums.uu - sums.u * sums.u;
+    var slope = (totalWeight * sums.uv - sums.u * sums.v) / determinant;
+    var intercept = (sums.v - slope * sums.u) / totalWeight;
+
+    return { slope: slope, intercept: intercept, participating: participating, totalWeight: totalWeight };
+  }
+
+  /**
+  * Weighted coefficient of determination (R²) on the original response
+  * scale, equivalent to computing R² after expanding every row into its
+  * frequency count of identical observations.
+  *
+  * @param {Array<{index:number,y:number,weight:number}>} participating -
+  *        The rows that contributed to the fit
+  * @param {Array<Array<number>>} points - One predicted `[x, yhat]` pair
+  *        per original data row
+  * @return {number} The weighted R² value, or NaN if it cannot be calculated
+  */
+  function weightedDeterminationCoefficient(participating, points) {
+    if (participating.length === 0) {
+      return NaN;
+    }
+
+    var weightSum = 0;
+    var weightedY = 0;
+    for (var i = 0; i < participating.length; i++) {
+      var entry = participating[i];
+      weightSum += entry.weight;
+      weightedY += entry.weight * entry.y;
+    }
+    var mean = weightedY / weightSum;
+
+    var ssyy = 0;
+    var sse = 0;
+    for (var _i = 0; _i < participating.length; _i++) {
+      var _entry = participating[_i];
+      var predicted = points[_entry.index][1];
+      var centered = _entry.y - mean;
+      var residual = _entry.y - predicted;
+      ssyy += _entry.weight * centered * centered;
+      sse += _entry.weight * residual * residual;
+    }
+
+    return 1 - sse / ssyy;
+  }
+
+  /**
+  * Fit a logarithmic curve `y = a + b ln(x)` with per-row frequencies.
+  * The returned contract (equation order, predict, points, string, r2)
+  * matches the unweighted method; `points` keeps one prediction per
+  * compressed table row while the coefficients and R² are weighted as if
+  * every row had been expanded to its frequency count.
+  *
+  * @param {Array} data - Rows of the form `[x, y]`, `[x, y, frequency]`,
+  *                       object rows, or plain rows with `options.frequencies`
+  * @param {Object} options - Fit options (precision etc.)
+  * @return {Object} The fit result
+  */
+  function logarithmicWithFrequencies(data, options) {
+    var fit = weightedTransformedFit(data, options, function (y) {
+      return y;
+    });
+    var coeffB = round(fit.slope, options.precision);
+    var coeffA = round(fit.intercept, options.precision);
+
+    var predict = function predict(x) {
+      return [round(x, options.precision), round(round(coeffA + coeffB * Math.log(x), options.precision), options.precision)];
+    };
+
+    var points = data.map(function (row) {
+      var xy = rowXY(row);
+      return predict(xy === null ? undefined : xy.x);
+    });
+
+    return {
+      points: points,
+      predict: predict,
+      equation: [coeffA, coeffB],
+      string: 'y = ' + coeffA + ' + ' + coeffB + ' ln(x)',
+      r2: round(weightedDeterminationCoefficient(fit.participating, points), options.precision)
+    };
+  }
+
+  /**
+  * Fit a power-law curve `y = a x^b` with per-row frequencies.
+  * The fit is a weighted linear regression of `ln(y)` on `ln(x)`; the
+  * intercept is exponentiated to recover `a`.
+  *
+  * @param {Array} data - Rows of the form `[x, y]`, `[x, y, frequency]`,
+  *                       object rows, or plain rows with `options.frequencies`
+  * @param {Object} options - Fit options (precision etc.)
+  * @return {Object} The fit result
+  */
+  function powerWithFrequencies(data, options) {
+    var fit = weightedTransformedFit(data, options, function (y) {
+      return Math.log(y);
+    });
+    var coeffA = round(Math.exp(fit.intercept), options.precision);
+    var coeffB = round(fit.slope, options.precision);
+
+    var predict = function predict(x) {
+      return [round(x, options.precision), round(round(coeffA * Math.pow(x, coeffB), options.precision), options.precision)];
+    };
+
+    var points = data.map(function (row) {
+      var xy = rowXY(row);
+      return predict(xy === null ? undefined : xy.x);
+    });
+
+    return {
+      points: points,
+      predict: predict,
+      equation: [coeffA, coeffB],
+      string: 'y = ' + coeffA + 'x^' + coeffB,
+      r2: round(weightedDeterminationCoefficient(fit.participating, points), options.precision)
+    };
+  }
+
+  /**
   * The set of all fitting methods
   *
   * @namespace
@@ -235,6 +584,10 @@
       };
     },
     logarithmic: function logarithmic(data, options) {
+      if (resolveFrequencySpec(data, options) !== null) {
+        return logarithmicWithFrequencies(data, options);
+      }
+
       var sum = [0, 0, 0, 0];
       var len = data.length;
 
@@ -268,6 +621,10 @@
       };
     },
     power: function power(data, options) {
+      if (resolveFrequencySpec(data, options) !== null) {
+        return powerWithFrequencies(data, options);
+      }
+
       var sum = [0, 0, 0, 0, 0];
       var len = data.length;
 
@@ -348,13 +705,13 @@
       });
 
       var string = 'y = ';
-      for (var _i = coefficients.length - 1; _i >= 0; _i--) {
-        if (_i > 1) {
-          string += coefficients[_i] + 'x^' + _i + ' + ';
-        } else if (_i === 1) {
-          string += coefficients[_i] + 'x + ';
+      for (var _i2 = coefficients.length - 1; _i2 >= 0; _i2--) {
+        if (_i2 > 1) {
+          string += coefficients[_i2] + 'x^' + _i2 + ' + ';
+        } else if (_i2 === 1) {
+          string += coefficients[_i2] + 'x + ';
         } else {
-          string += coefficients[_i];
+          string += coefficients[_i2];
         }
       }
 
@@ -372,8 +729,26 @@
     var reduce = function reduce(accumulator, name) {
       return _extends({
         _round: round
-      }, accumulator, _defineProperty({}, name, function (data, supplied) {
-        return methods[name](data, _extends({}, DEFAULT_OPTIONS, supplied));
+      }, accumulator, _defineProperty({}, name, function (data, supplied, extraFrequencies) {
+        var options = supplied;
+        var shorthandFrequencies = null;
+
+        // Accept `regression.logarithmic(data, [frequencies])` and
+        // `regression.logarithmic(data, options, frequencies)` as shorthands
+        // for an aligned per-row frequency array.
+        if (Array.isArray(supplied)) {
+          shorthandFrequencies = supplied;
+          options = {};
+        } else if (Array.isArray(extraFrequencies)) {
+          shorthandFrequencies = extraFrequencies;
+        }
+
+        var mergedOptions = _extends({}, DEFAULT_OPTIONS, options || {});
+        if (shorthandFrequencies !== null && mergedOptions.frequencies === undefined) {
+          mergedOptions.frequencies = shorthandFrequencies;
+        }
+
+        return methods[name](data, mergedOptions);
       }));
     };
 

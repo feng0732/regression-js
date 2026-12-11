@@ -78,6 +78,44 @@ const data = [[0,1],[32, 67] .... [12, 79]];
 const result = regression.polynomial(data, { order: 3 });
 ```
 
+### Per-row frequencies (compressed observations)
+
+When the same observation `[x, y]` occurs many times, the table can keep one row plus its occurrence count instead of repeating the row. The `logarithmic` and `power` fits accept an optional third element per row, `[x, y, frequency]`:
+
+```javascript
+// Equivalent to expanding every row into `frequency` copies of [x, y].
+const compressed = [
+  [1, 0, 2],        // [1, 0] occurs twice
+  [2, 6.93, 5],     // [2, 6.93] occurs five times
+  [3, 10.99, 1],
+  [4, 13.86, 3],
+];
+const result = regression.logarithmic(compressed, { precision: 10 });
+// result.equation / result.predict(x) / result.r2 are exactly the
+// weighted least-squares answer of the fully expanded table.
+```
+
+The same convention works for `regression.power`. Frequencies are positive numbers (integer counts in the usual case); every sum-of-products term of the transformed least-squares fit and the weighted `R²` is multiplied by the row frequency, so the coefficients, predictions and goodness-of-fit match the expanded observations (to floating-point precision).
+
+Frequencies can also be supplied separately, aligned with the rows:
+
+```javascript
+regression.logarithmic([[1, 0], [2, 6.93], [3, 10.99]], {
+  precision: 10,
+  frequencies: [2, 5, 1],   // aliases: frequency, freqs, freq, counts, count,
+                            // occurrences, weights, weight, repeats
+});
+regression.power(rows, { precision: 10 }, [2, 5, 1]); // third argument
+regression.logarithmic(rows, [2, 5, 1]);                // second argument
+regression.logarithmic([{ x: 1, y: 0, frequency: 2 }, …]); // object rows
+```
+
+Rows that do not contribute a valid observation are excluded from every statistic: rows with a missing response (`y === null` or `undefined`), non-finite `x`/`y`, a non-positive/invalid frequency (missing, `null`, `0`, negative, `NaN`/`Infinity`), or a value outside the domain required by the transform (`x <= 0` for `ln(x)`, and `y <= 0` for the power-law `ln(y)` transform). A plain two-element row is treated as one observation.
+
+The compressed table is never expanded: the fit uses a constant number of accumulators per row, so a short table whose total frequency is as large as `1e8` uses working memory proportional only to the number of rows. Calls that omit frequencies (plain `[x, y]` rows and no frequency option) follow the original, unweighted behaviour exactly, including the default `precision: 2` rounding.
+
+> For comparisons against a high-precision reference (for example an error tolerance of `1e-9`), pass a sufficiently large `precision` (such as `10`–`15`); the returned coefficients, predictions and `r2` are rounded to that many decimal places as in all other fits.
+
 ## Development
 
 - Install the dependencies with `npm install`
